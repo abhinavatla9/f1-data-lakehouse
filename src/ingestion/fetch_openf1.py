@@ -159,7 +159,7 @@ def fetch_and_save(endpoint_name, session_key, year, delay_bw_req, base_api_url,
         print(f"rows fetched in {file_name}: {len(data)}")
   
     elif status == 404:
-        print(f"No data found for the parameters: endpoint: {endpoint_name}, year: {year}, session: {session_key}")
+        print(f"No data found for the parameters: endpoint: {endpoint_name}, year: {year}, session: {session_key}, id: {build_file_path}")
     else:
         raise ValueError(f"Exited with status {status} for endpoint {endpoint_name}")
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True) 
