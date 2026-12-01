@@ -9,5 +9,5 @@
     "max_retries": 3,
     "retry_wait": 2,
     "session_name": "Race",
-    "max_sessions": 5
+    "max_sessions": 24
 }
