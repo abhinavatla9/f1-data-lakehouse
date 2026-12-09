@@ -9,5 +9,6 @@
     "max_retries": 3,
     "retry_wait": 2,
     "session_name": "Race",
-    "max_sessions": 24
+    "max_sessions": 24,
+    "export_path": "/Volumes/f1_lakehouse_dev/gold/exports"
 }

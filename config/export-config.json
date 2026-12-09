@@ -1,0 +1,16 @@
+{
+  "exports": [
+    {
+      "file": "driver_race_summary.json",
+      "table": "f1_lakehouse_dev.gold.driver_race_summary",
+      "sort_by": ["date_start", "driver_number"],
+      "round_columns": ["avg_pace", "best_lap"]
+    },
+    {
+      "file": "tyre_stint_performance.json",
+      "table": "f1_lakehouse_dev.gold.tyre_stint_performance",
+      "sort_by": ["date_start", "driver_number", "stint_number"],
+      "round_columns": ["avg_stint_pace", "deg_per_lap"]
+    }
+  ]
+}
