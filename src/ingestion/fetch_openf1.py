@@ -11,12 +11,10 @@ year = 2024
 print("checking config file...\n")
 
 #argument check
-if len(sys.argv) > 2:
+if len(sys.argv) > 1:
     setting_config = sys.argv[1]
     print(f"using ADB config file {sys.argv[1]}\n") 
-    repo_root = Path(__file__).resolve().parents[2]
-elif len(sys.argv) > 1:
-    raise ValueError("config root for ADB not provided")
+    repo_root = Path(sys.argv[0]).resolve().parents[2]
 else:
     setting_config = "openf1.json"
     repo_root = Path(__file__).resolve().parents[2]
