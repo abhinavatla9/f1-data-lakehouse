@@ -4,7 +4,7 @@ resources:
       name: f1-ingestion-job
       email_notifications:
         on_failure:
-          - abhinavatla9@gmail.com
+          - email@gmail.com
       schedule:
         quartz_cron_expression: 29 50 23 ? * Tue
         timezone_id: Asia/Calcutta
