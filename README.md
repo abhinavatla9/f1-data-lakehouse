@@ -1,8 +1,9 @@
-# 🏁 Project Parc Fermé — Production F1 Data Lakehouse
+# 🏁 Project Parc Fermé: F1 Data Lakehouse on Azure Databricks
 
-> A production-grade data platform that ingests, validates, models, and serves Formula 1 timing, strategy, and telemetry data on Azure Databricks — built to the standards of a real data engineering team, with SLAs, data contracts, CI/CD, observability, and incident postmortems.
+> An end-to-end medallion lakehouse that ingests the full 2024 Formula 1 season from the OpenF1 API, models it into analytics-ready data products for race strategy, and publishes them to a custom web UI. It's built to be idempotent, config-driven and rebuildable on any Azure account.
 
-![Status](https://img.shields.io/badge/status-in%20development-yellow)
+![Status](https://img.shields.io/badge/v1%20data%20platform-complete-brightgreen)
+![UI](https://img.shields.io/badge/UI-in%20progress-yellow)
 ![Platform](https://img.shields.io/badge/platform-Azure%20Databricks-red)
 ![Language](https://img.shields.io/badge/language-PySpark-orange)
 ![Storage](https://img.shields.io/badge/storage-Delta%20Lake-blue)
@@ -10,385 +11,241 @@
 
 ---
 
-## 📋 Table of Contents
+## Contents
 1. [Business Context](#1-business-context)
-2. [Scope](#2-scope)
-3. [Data Sources](#3-data-sources)
-4. [Architecture](#4-architecture)
-5. [Data Model](#5-data-model-gold-layer)
-6. [PySpark Competencies](#6-pyspark-competencies)
-7. [Data Quality Rules](#7-data-quality-rules)
-8. [Non-Functional Requirements](#8-non-functional-requirements)
-9. [Engineering Standards](#9-engineering-standards)
-10. [Sprint Plan & Progress](#10-sprint-plan--progress)
-11. [Incident Log (Chaos Drills)](#11-incident-log-chaos-drills)
-12. [Results & Metrics](#12-results--metrics)
-13. [Documentation Index](#13-documentation-index)
-14. [Setup & Running](#14-setup--running)
-15. [Stretch Goals](#15-stretch-goals)
-16. [Design Review Questions](#16-design-review-questions)
+2. [Results at a Glance](#2-results-at-a-glance)
+3. [Architecture](#3-architecture)
+4. [Layer Design](#4-layer-design)
+5. [Gold Data Products](#5-gold-data-products)
+6. [Engineering Highlights](#6-engineering-highlights)
+7. [Validation](#7-validation)
+8. [Known Limitations](#8-known-limitations)
+9. [Repository Structure](#9-repository-structure)
+10. [Running It](#10-running-it)
+11. [Roadmap](#11-roadmap)
 
 ---
 
 ## 1. Business Context
 
-**Sector Three Analytics** (fictional) delivers race strategy insights to two internal customers:
+**Sector Three Analytics** (a fictional company) provides race strategy insights. Analysts were answering the same questions by hand in spreadsheets:
 
-| Customer | Needs | SLA |
-|---|---|---|
-| **Strategy Desk** (analysts) | Tyre degradation, pit stop effectiveness, undercut/overcut outcomes, clean-air race pace | Gold data available **≤ 30 min** after session data lands |
-| **Media Desk** (content team) | Pit stop leaderboards, position-change stories, fastest laps, teammate head-to-heads | Same day, and the numbers must **never contradict official results** |
+- *How did each driver's race actually go: pace, places gained, pit stops?*
+- *Which tyre compound held up best, and how fast did it wear?*
 
-**Problem:** Analysis is currently done by hand in spreadsheets, and incorrect figures have been published twice.
-**Goal:** Replace the manual process with an automated, tested, observable pipeline.
-**Guiding principle:** *Trust is the product.* A wrong number costs more than a late one.
+**Goal:** replace the manual work with an automated pipeline whose numbers can be traced back to the source and checked.
+
+**Guiding principle:** *trust is the product.* Every gold metric has a written definition and is validated against hand-computed reference values.
 
 ---
 
-## 2. Scope
+## 2. Results at a Glance
 
-### In Scope
-- All sessions (FP, Sprint, Qualifying, Race) for the **2023, 2024 and 2025** seasons: reference and lap-level data
-- High-frequency telemetry (car data + location) for **at least 5 races**
-- **Replay mode**: stream a historical race through the pipeline as if it were live
-- Historical results (1950 onward) for reconciliation and dimensions
-
-### Out of Scope
-- Machine learning predictions (Stretch only)
-- Paid or commercial F1 data feeds
-- A public-facing application
-
-### Priority Levels
-| Level | Meaning |
+| Metric | Value |
 |---|---|
-| **Must** | Required for demo day. Never cut. |
-| **Should** | Delivered if on schedule |
-| **Stretch** | Differentiators |
+| Season covered | **2024**, all **24 races** |
+| Source endpoints ingested | **11** (including high-frequency telemetry: car_data, location) |
+| Silver tables | **11**, typed, deduplicated, keyed |
+| Gold data products | **2** (driver race summary, tyre stint performance) |
+| Full load, API → gold → export | **~1h54m** |
+| Of which, transformation (bronze → export) | **~11 min** |
+| Duplicate natural keys after re-runs | **0** |
+| Reference-session checks (China 2024) | **All passing** |
+
+![Job run](docs/images/job_run.png)
 
 ---
 
-## 3. Data Sources
+## 3. Architecture
 
-| Source | Role | Endpoints / Entities | Known Challenges |
-|---|---|---|---|
-| **OpenF1 API** | Primary | meetings, sessions, drivers, laps, stints, pit, position, intervals, weather, race_control, team_radio, car_data, location | Rate limits, very large telemetry payloads (requires chunking), mixed timestamp precision, null lap durations, live-access terms |
-| **Jolpica API** (Ergast successor) | Secondary / reconciliation | seasons, results, standings, constructors, circuits | Pagination, identifiers that differ from OpenF1 (cross-source key mapping required) |
+```mermaid
+flowchart LR
+    A[OpenF1 API] -->|Python ingestion<br/>backoff + incremental snapshot| B[(Landing<br/>raw JSON volume)]
+    B -->|Auto Loader| C[(Bronze<br/>11 Delta tables)]
+    C -->|Structured Streaming<br/>foreachBatch MERGE| D[(Silver<br/>11 typed, deduped tables)]
+    D -->|Batch overwrite| E[(Gold<br/>2 data products)]
+    E -->|Export task| F[JSON snapshot<br/>in Git]
+    F --> G[Custom web UI]
+```
 
-📄 Full grain, keys, volumes and quirks per endpoint: [`docs/data_contracts.md`](docs/data_contracts.md)
-
----
-
-## 4. Architecture
-
-### Data Flow
-
-    OpenF1 API ──┐
-                 ├──► Ingestion Service ──► ADLS Gen2 Landing ──► Bronze ──► Silver ──► Gold ──► Databricks SQL Dashboard
-    Jolpica API ─┘    (config-driven,        (immutable raw)       (Auto      (typed,    (star
-                       retries, rate-                               Loader)    deduped,   schema)
-                       limited, resumable)                                     validated)
-                                                                       │          │
-                                                                       ▼          ▼
-                                                                   Quarantine   Ops (run logs,
-                                                                   (rejects)    metrics, freshness)
-
-> Replace this with a proper architecture diagram image on Day 14.
-
-### Platform
 | Component | Technology |
 |---|---|
 | Compute | Azure Databricks |
 | Storage | ADLS Gen2 + Delta Lake |
-| Governance | Unity Catalog |
-| Secrets | Azure Key Vault–backed secret scope |
-| Orchestration | Lakeflow Jobs |
-| Pipelines | Lakeflow Declarative Pipelines (Python) + Structured Streaming |
-| CI/CD | Databricks Asset Bundles + GitHub Actions |
-| Infrastructure | Terraform (Should) |
-| Serving | Databricks SQL dashboards |
+| Governance | Unity Catalog (catalog, schemas, volumes) |
+| Ingestion | Python (requests), run as a Databricks Job task |
+| Processing | PySpark: Auto Loader, Structured Streaming, Delta MERGE |
+| Orchestration | Databricks Jobs, Git-sourced from `main` |
+| Serving | Static JSON snapshot → custom HTML/CSS/JS UI |
 
-### Unity Catalog Layout
-| Catalog | Schemas |
+![Job DAG](docs/images/job_dag.png)
+
+---
+
+## 4. Layer Design
+
+| Layer | Location | Contract |
+|---|---|---|
+| **Landing** | `landing.raw` volume | Raw API responses as JSON files, never modified |
+| **Bronze** | `bronze` schema | One Delta table per endpoint. Auto Loader, all columns as strings, rescued-data column, ingestion metadata (`_source_file_path`, `_modification_time`, `_ingestion_time`) |
+| **Silver** | `silver` schema | Strictly cast types, deduplicated on a **natural key** per table, null-key guard, idempotent MERGE |
+| **Gold** | `gold` schema | Denormalised, analytics-ready tables. Reads silver only. Full overwrite per run. |
+| **Ops** | `ops.checkpoints` volume | Ingestion snapshot + per-endpoint streaming checkpoints |
+| **Export** | `gold.exports` volume → `ui/data/` | Published JSON snapshot for the UI |
+
+**Silver natural keys** (from `config/silver-tables.json`):
+
+| Table | Natural key |
 |---|---|
-| `dev` | landing · bronze · silver · gold · ops · quarantine |
-| `prod` | landing · bronze · silver · gold · ops · quarantine |
+| laps, pit | session_key, driver_number, lap_number |
+| stints | session_key, driver_number, stint_number |
+| position, intervals, car_data, location | session_key, driver_number, date |
+| drivers | session_key, driver_number |
+| weather | session_key, date |
+| race_control | session_key, date, message |
+| sessions | session_key |
 
-**Rules**
-- Nothing is deployed to `prod` by hand. CI/CD only.
-- Least-privilege access: the `strategy_analysts` group reads **gold only**.
+![Catalog](docs/images/catalog_tree.png)
 
-### Layer Responsibilities
-| Layer | Contract |
+---
+
+## 5. Gold Data Products
+
+### `gold.driver_race_summary`: one row per driver per race
+
+| Metric | Definition |
 |---|---|
-| **Landing** | Raw API responses, written once and never modified. Deterministic paths by source / endpoint / season / session / run ID. |
-| **Bronze** | One table per endpoint, loaded incrementally. Explicit schemas. Rescued-data column. Ingestion metadata on every row. |
-| **Silver** | Typed, UTC-normalized, deduplicated, validated. Failed rows go to quarantine with a reason code. |
-| **Gold** | Business-ready star schema. The only layer analysts may query. |
-| **Ops** | Every run logged: status, duration, rows in/out per layer, errors. |
-| **Quarantine** | Rejected records with rule ID, reason and run ID, for review and replay. |
+| laps_completed | Highest lap number recorded |
+| best_lap | Fastest lap duration (s) |
+| clean_laps | Laps excluding lap 1 and pit-out laps |
+| avg_pace | Average lap time over clean laps (s) |
+| start_position / finish_position | First / last recorded position by time |
+| positions_gained | start − finish (negative = places lost) |
+| pit_stops | Number of pit entries (0 if none) |
 
-### Budget
-- Hard ceiling: **US $50** for the sprint
-- Budget alert configured **before** any resource is created
-- Exceeding the budget counts as a production incident and requires a postmortem
+Plus race and driver context: date, country, circuit, driver name, acronym, team, team colour.
 
----
+### `gold.tyre_stint_performance`: one row per driver per stint
 
-## 5. Data Model (Gold Layer)
-
-### Dimensions
-| Table | Grain | Notes |
-|---|---|---|
-| `dim_driver` | Driver version | **SCD Type 2.** Mid-season team changes; car numbers reused across eras. |
-| `dim_constructor` | Constructor version | **SCD Type 2.** AlphaTauri → RB → Racing Bulls modeled as one entity with history. |
-| `dim_session` | Session | Meeting, circuit, session type, UTC + local time |
-| `dim_circuit` | Circuit | Country, timezone |
-
-### Facts & Aggregates
-| Table | Grain | Key Measures |
-|---|---|---|
-| `fact_lap` | Driver × session × lap | Lap time, sectors, compound, tyre age, stint, SC/VSC/red-flag flag, pit in/out flag |
-| `fact_stint` | Driver × session × stint | Compound, length, **degradation rate (s/lap)** |
-| `fact_pit_stop` | Driver × session × stop | Pit lane duration, positions gained/lost within N laps (undercut/overcut outcome) |
-| `fact_position` | Driver × session × lap | End-of-lap position, change vs. previous lap |
-| `fact_telemetry_1s` | Driver × session × second | Avg/max speed, throttle %, brake, gear, DRS, lap number |
-| `agg_race_pace` | Driver × race | Median clean-air pace excluding SC, pit and outlier laps |
-
----
-
-## 6. PySpark Competencies
-
-Every item below must appear in the codebase and be explainable at the design review.
-
-| # | Competency | Where | Status |
-|---|---|---|---|
-| P1 | Explicit schemas (no inference in production) | All bronze tables | ⬜ |
-| P2 | Structured Streaming + Auto Loader, checkpoints, available-now & continuous triggers | Bronze, replay mode | ⬜ |
-| P3 | Watermarks + streaming deduplication | Silver telemetry | ⬜ |
-| P4 | **Range join**: telemetry samples → laps by time window | `fact_telemetry_1s` | ⬜ |
-| P5 | **As-of join**: car data → nearest location sample | Silver telemetry | ⬜ |
-| P6 | Broadcast joins, verified via query plan | Dimension lookups | ⬜ |
-| P7 | Window functions: lag, lead, row_number, rank, running and framed aggregates | `fact_lap`, `fact_position`, `fact_pit_stop` | ⬜ |
-| P8 | **Grouped Pandas UDF**: regression per stint | Tyre degradation | ⬜ |
-| P9 | Delta MERGE inside foreachBatch | SCD2 dimensions | ⬜ |
-| P10 | Complex types & higher-order functions (arrays, structs, explode) | Nested API parsing | ⬜ |
-| P11 | Performance: liquid clustering, compaction, AQE, skew handling, before/after plans | `docs/PERFORMANCE.md` | ⬜ |
-| P12 | DataFrame unit testing | Test suite | ⬜ |
-
-> **Rule:** Python only, including the declarative pipelines. SQL is permitted only for dashboards and ad-hoc analysis.
-
----
-
-## 7. Data Quality Rules
-
-| ID | Rule | Action on Failure | Status |
-|---|---|---|---|
-| DQ-01 | Speed 0–380 km/h; gear 0–8; throttle 0–100 | Quarantine row | ⬜ |
-| DQ-02 | No duplicate telemetry on (session, driver, timestamp) | Drop and count | ⬜ |
-| DQ-03 | Lap times within justified per-circuit bounds | Flag as outlier (do not drop) | ⬜ |
-| DQ-04 | Every lap maps to exactly one stint | **Fail run** | ⬜ |
-| DQ-05 | **Final race classification matches official Jolpica results 100%** | **Fail run, block gold publish** | ⬜ |
-| DQ-06 | Gold freshness ≤ 30 min after session lands | Alert | ⬜ |
-| DQ-07 | Row counts in/out logged per layer; unexplained loss > 0.5% | Alert | ⬜ |
-
----
-
-## 8. Non-Functional Requirements
-
-| Area | Requirement | Status |
-|---|---|---|
-| **Idempotency** | Re-running any pipeline produces identical row counts and values | ⬜ |
-| **Backfill** | One parameterized job backfills any season/session range, with no code changes | ⬜ |
-| **Late / revised data** | Upstream corrections are reflected on the next run; history preserved where relevant | ⬜ |
-| **Schema evolution** | New upstream fields never break the pipeline; they're captured, logged and reviewed | ⬜ |
-| **Resilience** | Retries with exponential backoff, rate-limit compliance, resume from point of failure | ⬜ |
-| **Security** | Zero secrets in Git. All secrets in Key Vault. | ⬜ |
-| **Config-driven** | New endpoint = config change, not a new pipeline | ⬜ |
-| **Observability** | Ops schema answers what ran, when, how long, how many rows, what failed | ⬜ |
-| **Performance SLA** | One race session landing → gold in **< 20 min** | ⬜ |
-| **Cost** | Total sprint spend ≤ US $50 | ⬜ |
-
----
-
-## 9. Engineering Standards
-
-### Git Workflow
-- Protected `main` branch. No direct pushes.
-- One feature branch per ticket, named after the ticket (e.g. `feature/F1-103-ingestion`)
-- Every change goes through a pull request with a description and self-review checklist
-- Commit messages reference ticket IDs
-
-### CI/CD
-| Trigger | Action |
+| Metric | Definition |
 |---|---|
-| Pull request | Run tests + validate bundle |
-| Merge to `main` | Deploy to `dev` |
-| Tagged release | Deploy to `prod` |
+| compound, tyre_age_at_start | From stints |
+| lap_start, lap_end, stint_laps | Stint window |
+| clean_laps | **Representative** laps in the stint |
+| avg_stint_pace | Average representative lap time (s) |
+| deg_per_lap | Linear regression slope of lap time vs lap number (s/lap) |
 
-### Definition of Done
-A ticket is **done** only when:
-- [ ] Acceptance criteria met
-- [ ] Tests written and passing
-- [ ] Documentation updated
-- [ ] Idempotency verified (re-run check)
-- [ ] Ops logging in place
-- [ ] Merged via pull request with CI green
+**Representative lap** = not lap 1 **and** not a pit-out lap **and** lap time ≤ **107%** of the driver's best lap in that race (removes in-laps, safety car laps and incidents).
+
+![Tyre stints](docs/images/gold_tyre_stints.png)
 
 ---
 
-## 10. Sprint Plan & Progress
+## 6. Engineering Highlights
 
-**Sprint 1:** Thu 22 Oct 2026 → Wed 4 Nov 2026 · 14 sessions × 2 hours = **28 hours**
-
-### Week 1 — Foundations & Silver
-- [ ] **Day 1 · F1-101 Environment & Governance**: budget alert, resource group, ADLS, workspace, Unity Catalog (dev/prod + schemas), Key Vault secret scope, repo with branch protection
-- [ ] **Day 1 · F1-102 Data Discovery**: profile every endpoint; draft `docs/data_contracts.md`
-- [ ] **Day 2 · F1-103 Ingestion Service**: config-driven, chunked telemetry, retries/backoff, rate limiting, resumable, deterministic landing paths, ops logging; one race weekend landed
-- [ ] **Day 3 · F1-104 Bronze Layer**: config-driven Auto Loader for all endpoints, explicit schemas, rescued data, ingestion metadata; zero duplicates on re-run
-- [ ] **Day 4 · F1-105 Silver Reference Data**: typed, UTC-normalized, deduped, validated, quarantine; OpenF1 ↔ Jolpica key mapping
-- [ ] **Day 5 · F1-106 Silver Telemetry**: streaming with watermark dedupe, DQ-01/02, as-of join of car data → location
-- [ ] **Day 6 · F1-107 Telemetry → Lap Enrichment**: range join, lap ↔ stint mapping (DQ-04), query plans before/after
-- [ ] **Day 7 · F1-108 SCD2 Dimensions**: `dim_driver` and `dim_constructor` via MERGE in foreachBatch; Racing Bulls lineage correct
-- [ ] **Day 7 · 🧑‍💼 Midpoint Design Review**: demo Bronze → Silver
-
-### Week 2 — Gold, Quality, Production
-- [ ] **Day 8 · F1-109 Gold Facts**: `fact_lap`, `fact_stint`, `fact_pit_stop`, `fact_position`, `fact_telemetry_1s`
-- [ ] **Day 9 · F1-110 Strategy Analytics**: tyre degradation (grouped Pandas UDF), undercut/overcut logic, `agg_race_pace` with defensible exclusion rules
-- [ ] **Day 10 · F1-111 Data Quality & Observability**: all DQ rules enforced, DQ-05 reconciliation passing for every race, ops dashboard, alerts
-- [ ] **Day 11 · F1-112 Testing**: unit tests per transformation module; integration test on a frozen fixture session
-- [ ] **Day 11 · F1-113 CI/CD**: Asset Bundles (dev/prod) + GitHub Actions; first prod deploy via pipeline only
-- [ ] **Day 12 · F1-114 Orchestration, Backfill & Replay**: job DAG with dependencies, retries and notifications; 2023–2025 backfill; replay mode at accelerated speed
-- [ ] **Day 13 · F1-115 Performance & Cost**: liquid clustering, compaction, AQE review; `docs/PERFORMANCE.md`; SLA measured; postmortems finalized
-- [ ] **Day 14 · F1-116 Serving, Docs & Demo**: SQL dashboard, final README, runbook, ADRs, retrospective
-- [ ] **Day 14 · 🎤 Demo Day**: 15-minute walkthrough
-
-> **Scope rule:** If behind schedule, cut Stretch first, then Should. Never cut Musts, tests or DQ-05.
-
-### Daily Standup Log
-| Day | Done | Next | Blockers | Hours | Risks |
-|---|---|---|---|---|---|
-| 1 | | | | | |
-| 2 | | | | | |
-| 3 | | | | | |
-| 4 | | | | | |
-| 5 | | | | | |
-| 6 | | | | | |
-| 7 | | | | | |
-| 8 | | | | | |
-| 9 | | | | | |
-| 10 | | | | | |
-| 11 | | | | | |
-| 12 | | | | | |
-| 13 | | | | | |
-| 14 | | | | | |
+| Area | What was done |
+|---|---|
+| **Idempotency** | Silver uses Delta MERGE on natural keys. Re-runs produce 0 duplicates (verified with count > 1 checks). Gold uses atomic overwrite. |
+| **Incremental processing** | Ingestion keeps a snapshot of fetched sessions; Auto Loader and streaming checkpoints process only new data |
+| **Config-driven** | Endpoints, natural keys, casts and exports live in JSON config. A new silver table = a config entry, not new code. |
+| **Generic streaming merge** | One function factory (closure) builds the foreachBatch handler for every silver table |
+| **Data correctness guards** | Window-based dedup (latest ingestion wins), strict ANSI casting, a null natural key fails the batch (`NULL = NULL` never matches in MERGE) |
+| **Error handling** | Collect-then-fail: every table is attempted, failures are reported together, the Job fails visibly |
+| **Resilience** | API retries with exponential backoff on 429/5xx |
+| **Correct joins** | Aggregate before joining (avoids fan-out); range join of laps into stint windows; left joins from the grain's base table |
+| **Portability** | Git-sourced Job on `main`, relative paths only, no user or workspace paths. Ingestion resolves the repo root from its own location. |
+| **Serving** | Gold is exported to a deterministic, sorted JSON snapshot with a manifest of row counts. The UI needs no running compute and no credentials. |
 
 ---
 
-## 11. Incident Log (Chaos Drills)
+## 7. Validation
 
-Five unannounced production incidents are injected during the sprint. Each one requires a fix and a postmortem (timeline, root cause, impact, fix, prevention) in [`docs/postmortems/`](docs/postmortems/).
+Reference values were computed independently from the OpenF1 API for **session 9673 (China 2024)** and compared with the pipeline output:
 
-**Incident categories:** upstream schema change · duplicate/replayed source files · API outage or rate limiting mid-backfill · late-arriving corrections · accidental full reprocess
-
-| # | Date | Incident | Detection Method | Time to Resolve | Postmortem |
-|---|---|---|---|---|---|
-| INC-001 | | | | | |
-| INC-002 | | | | | |
-| INC-003 | | | | | |
-| INC-004 | | | | | |
-| INC-005 | | | | | |
-
----
-
-## 12. Results & Metrics
-
-*To be completed with measured values only. No estimates.*
-
-| Metric | Target | Actual |
+| Check | Expected | Result |
 |---|---|---|
-| Seasons ingested (reference + laps) | 3 | |
-| Races with full telemetry | ≥ 5 | |
-| Total rows processed | — | |
-| Telemetry rows per race weekend | — | |
-| Landing → gold time per race | < 20 min | |
-| DQ-05 reconciliation pass rate | 100% | |
-| Records quarantined (%) | — | |
-| Duplicates removed | — | |
-| Test count / pass rate | — | |
-| Range join speed-up after optimization | — | |
-| Total sprint cost | ≤ $50 | |
-| Cost per race processed | — | |
+| silver.laps rows | 1,033 | ✅ |
+| silver.stints rows | 60 | ✅ |
+| silver.pit rows | 40 | ✅ |
+| Duplicate natural keys (all silver tables) | 0 | ✅ |
+| gold.driver_race_summary rows | 20 | ✅ |
+| VER stint 1: clean laps / pace / deg | 11 / 100.978 / 0.115 | ✅ |
+| HAM stint 3: clean laps / pace / deg | 25 / 101.276 / 0.033 | ✅ |
+| Distinct races in gold | 24 | ✅ |
+| Export manifest counts = gold counts | Equal | ✅ |
+
+A real bug caught by these checks: the representative-lap filter was missing the lap 1 rule. It only showed up for the **pole sitter**, whose clean opening lap passed the 107% test. Details are in the [runbook](docs/runbook.md#9-troubleshooting-past-incidents).
 
 ---
 
-## 13. Documentation Index
+## 8. Known Limitations
 
-| Document | Purpose | Status |
+| Limitation | Impact |
+|---|---|
+| avg_pace (driver summary) includes safety car laps | Drivers with more SC laps look slower |
+| deg_per_lap is not fuel-corrected | Fuel burn makes cars faster each lap, so true tyre wear is **understated** |
+| Stints with fewer than 2 representative laps | deg_per_lap is null |
+| OpenF1 `stop_duration` is null for 2024 | Pit analysis must use `pit_duration` (pit lane time) |
+| 2024 season only | Other seasons need only a config change plus a run |
+| Job built in the UI (exported to YAML), notebooks without unit tests or CI | See roadmap |
+
+---
+
+## 9. Repository Structure
+
+```
+config/                  # adb-config-f1.json, openf1.json, silver-tables.json
+src/
+  setup/                 # Unity Catalog setup (schemas, volumes)
+  ingestion/             # fetch_openf1.py
+  bronze/                # Auto Loader for all endpoints
+  silver/                # Generic streaming MERGE
+  gold/                  # One notebook per data product
+  export/                # Gold → JSON snapshot
+resources/               # Job definition (YAML)
+ui/
+  data/                  # Published JSON snapshot (sessions, summary, stints, manifest)
+docs/
+  runbook.md             # Build, run, verify, troubleshoot
+  images/                # Screenshots
+```
+
+---
+
+## 10. Running It
+
+Everything needed to rebuild the platform from zero on a new Azure account (resources, Unity Catalog, Job, expected run times, acceptance checks, reprocessing and troubleshooting) is in the **[runbook](docs/runbook.md)**.
+
+In short: create the Azure resources → run the setup notebook → link GitHub → create the Job from `resources/` → run → check the 9673 values.
+
+---
+
+## 11. Roadmap
+
+### v1: finishing
+- [ ] Custom interactive UI (race picker, results, tyre stints) on `ui/data/`
+- [ ] Deploy UI to Azure Static Web Apps
+- [ ] Rebuild on a fresh Azure account from the runbook only, and re-validate
+- [ ] Architecture Decision Records (serving layer, silver design, checkpoint layout)
+- [ ] Tag `v1.0`
+
+### v1.1: hardening
+- [ ] `gold.pit_stop_performance`
+- [ ] Databricks Asset Bundle (`databricks.yml`) replacing the UI-built Job
+- [ ] Setup SQL parameterised (storage account, catalog)
+- [ ] Unit tests for transformations + CI on pull requests
+- [ ] Fuel-corrected degradation; safety-car-aware pace
+
+### v2: live race companion (Kafka streaming)
+| Phase | When | What |
 |---|---|---|
-| [`docs/data_contracts.md`](docs/data_contracts.md) | Grain, keys, volume, quirks per endpoint | ⬜ |
-| [`docs/adr/`](docs/adr/) | ≥ 4 Architecture Decision Records | ⬜ |
-| [`docs/runbook.md`](docs/runbook.md) | Rerun, backfill, recovery, secret rotation | ⬜ |
-| [`docs/postmortems/`](docs/postmortems/) | One per incident | ⬜ |
-| [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) | Benchmarks, query plans, cost analysis | ⬜ |
-| [`docs/retro.md`](docs/retro.md) | Sprint retrospective | ⬜ |
-
-**Suggested ADR topics:** Auto Loader vs. direct API-to-Delta writes · SCD2 design · streaming vs. batch per layer · clustering/partitioning strategy · cross-source key mapping approach
-
----
-
-## 14. Setup & Running
-
-*To be completed by Day 14.*
-
-### Prerequisites
-- [ ] Azure subscription with budget alert
-- [ ] Azure Databricks workspace (Unity Catalog enabled)
-- [ ] ADLS Gen2 storage account
-- [ ] Azure Key Vault + Databricks secret scope
-- [ ] GitHub repository with Actions enabled
-- [ ] Databricks CLI configured locally
-
-### Deployment
-*Document how to deploy to dev and prod via Asset Bundles.*
-
-### Running a Session Load
-*Document how to ingest and process a single session by parameter.*
-
-### Running a Backfill
-*Document how to backfill a season or session range.*
-
-### Running Replay Mode
-*Document how to replay a historical race as a stream.*
-
----
-
-## 15. Stretch Goals
-- [ ] Telemetry for the full 2025 season
-- [ ] Live session ingestion (subject to OpenF1 access terms)
-- [ ] Teammate head-to-head telemetry by corner (location-based corner detection)
-- [ ] Tyre-life forecast with tracked accuracy
-- [ ] Unity Catalog lineage screenshots in docs
-- [ ] Cost per race as a tracked ops metric
-- [ ] Full infrastructure in Terraform
-
----
-
-## 16. Design Review Questions
-
-The project is complete when every question below can be answered with evidence from this repo:
-
-1. Walk through what happens end to end when a new race session lands.
-2. The pipeline ran twice by accident. Prove nothing was duplicated.
-3. Why a range join for telemetry, and what did the plan look like before optimization?
-4. How do you guarantee a driver's 2023 laps are attributed to the correct team?
-5. A lap time is corrected upstream three days later. What happens?
-6. Which tables are streaming, and why not all of them?
-7. Where is the data skew in this dataset and how was it handled?
-8. What breaks first at 10× data volume?
-9. What did the sprint cost, and where did the money go?
-10. Describe the worst incident this sprint and what you'd do differently.
+| 0 | Dec 2026 | Kafka fundamentals locally (topics, partitions, offsets, consumer groups) |
+| 1 | Dec–Jan | Replay producer: stream a 2024 race into Kafka at real or accelerated speed |
+| 2 | Jan 2027 | Azure Event Hubs (Kafka API) → Databricks Structured Streaming with event time and watermarks |
+| 3 | Feb 2027 | Live UI: track map from location data, live order and gaps, tyre age compared with historical gold |
+| 4 | Feb–Mar 2027 | Live at pre-season testing, then the Bahrain GP, using the OpenF1 live feed |
 
 ---
 
 ## 📜 Data & Licensing
-Data comes from [OpenF1](https://openf1.org) and [Jolpica](https://github.com/jolpica/jolpica-f1). This is an independent portfolio project and is not affiliated with Formula 1, the FIA or any team. "Sector Three Analytics" is a fictional company used for project framing.
+Data comes from [OpenF1](https://openf1.org). This is an independent portfolio project and is not affiliated with Formula 1, the FIA or any team. "Sector Three Analytics" is a fictional company used for project framing.
