@@ -1,19 +1,8 @@
-## Linked Issue
 Closes #
 
-## Summary
-What changed and why.
+## What & why
 
-## How I Tested It
-Steps taken to verify this works.
+## How I verified it
+- [ ]
 
-## Definition of Done
-- [ ] Acceptance criteria met
-- [ ] Tests written and passing
-- [ ] Documentation updated
-- [ ] Idempotency verified (re-run check)
-- [ ] Ops logging in place
-- [ ] CI green
-
-## Evidence
-Screenshots, row counts, run IDs, query plans.
+## Notes / follow-ups
