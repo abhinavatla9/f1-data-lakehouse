@@ -241,4 +241,5 @@ __marimo__/
 
 # Local data (never commit data)
 data/
+!ui/data
 output/
