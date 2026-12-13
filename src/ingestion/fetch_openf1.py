@@ -14,7 +14,7 @@ print("checking config file...\n")
 if len(sys.argv) > 2:
     setting_config = sys.argv[1]
     print(f"using ADB config file {sys.argv[1]}\n") 
-    repo_root = Path(sys.argv[2])
+    repo_root = Path(__file__).resolve().parents[2]
 elif len(sys.argv) > 1:
     raise ValueError("config root for ADB not provided")
 else:
